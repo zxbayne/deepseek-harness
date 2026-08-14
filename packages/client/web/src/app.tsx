@@ -9,6 +9,7 @@ import type { ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { bindSnapshotSelector } from '@deepseek-ai/dsh-client-web-react'
 import { DocumentTitle } from './DocumentTitle.tsx'
+import { AuthGate } from './AuthGate.tsx'
 // Type-only: pulls the runtime's SlotMap declaration merge (the 'root' key) into this program.
 import type {} from '@deepseek-ai/dsh-client-runtime/client'
 
@@ -27,6 +28,9 @@ export function buildRenderApp(deps: AssemblyDeps): () => ReactNode {
   const { ctx } = deps
   const sessions = ctx.get('sessions')
   if (sessions === undefined) throw new Error('shell assembly: sessions service unavailable')
+  // Optional: absent in a runtime without the connection-state provider (e.g. the
+  // test runtime) — the auth gate then passes through.
+  const connectionState = ctx.get('connectionState')
   const useSessions = bindSnapshotSelector(sessions.list)
   const SessionDocumentTitle = (): ReactNode => {
     const title = useSessions((state) => {
@@ -38,7 +42,9 @@ export function buildRenderApp(deps: AssemblyDeps): () => ReactNode {
   return () => (
     <>
       <SessionDocumentTitle />
-      {ctx.slots.renderSlot('root', {})}
+      <AuthGate connectionState={connectionState}>
+        {ctx.slots.renderSlot('root', {})}
+      </AuthGate>
     </>
   )
 }

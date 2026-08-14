@@ -1,6 +1,7 @@
 /** Browser runtime services for slots, sessions, workspaces, and connection-stream delivery. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle, SessionId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ConnectionState } from '@deepseek-ai/dsh-client-connection/client'
 // Type-only: the ctx.remote merge. Deliberately the gateway's Client half rather
 // than api-remotes': that face imports a Host-tsdown-generated artifact, and this
 // project sits in the Host build graph.
@@ -67,7 +68,8 @@ export type {
   DirectoryEntry, DirectoryListing, WorkspaceId, WorkspaceView,
 } from '@deepseek-ai/dsh-client-connection/client'
 // Runtime owns the snapshot store; web-react only binds it to React.
-export { createSnapshotStore, defineStore, shallowEqual } from './contract/store.ts'
+import { createSnapshotStore, defineStore, shallowEqual } from './contract/store.ts'
+export { createSnapshotStore, defineStore, shallowEqual }
 export type {
   EngineStoreHandle, EngineStoreInstance, ObservableSnapshot, SnapshotStore,
 } from './contract/store.ts'
@@ -172,6 +174,8 @@ declare module '@deepseek-ai/cordis' {
     conversationEvents: import('./conversation/event-registry.ts').ConversationEventRegistry
     /** Per-target Conversation snapshot builder registry. */
     conversationViews: import('./conversation/view-registry.ts').ConversationViewRegistry
+    /** Connection generation state ('connected'/'reconnecting'/'unauthorized'; undefined while connecting). */
+    connectionState: import('./contract/store.ts').ObservableSnapshot<ConnectionState | undefined>
     /** The outward face only; the concrete service stays inside the runtime. */
     sessions: import('./contract/sessions.ts').ISessions
     /** The outward face only; the concrete service stays inside the runtime. */
@@ -192,6 +196,8 @@ export function apply(ctx: Context): void {
     views: new ConversationViewRegistry(ctx),
   }
   const connection = ctx.get('connection') as ConnectionHandle
+  const connectionState = createSnapshotStore<ConnectionState | undefined>(undefined)
+  ctx.provide('connectionState', connectionState)
   const sessions = new SessionRuntime(ctx, connection.api, ctx.remote, conversation)
   ctx.typert.contexts.registerClient('agent', {
     identity: candidate => sessions.scopeOf(candidate),
@@ -224,6 +230,7 @@ export function apply(ctx: Context): void {
       // Generation death fires before any next-generation frame can arrive
       // (reconnect replays flow from stream open, ahead of onConnected):
       // the only safe moment to drop generation-scoped interaction state.
+      connectionState.set(state)
       if (state === 'reconnecting') {
         sessions.handleDisconnected()
       }

@@ -8,6 +8,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import type { SessionId } from '../src/client/api.ts'
+import { HttpError } from '../src/client/api.ts'
 import type { ConnectionState } from '../src/client/connection.ts'
 import { ConnectionController } from '../src/client/connection.ts'
 import { FakeApiClient, deferred, ok } from './fake-api.client.ts'
@@ -317,6 +318,50 @@ describe('connection lifecycle', () => {
       expect(api.callsOf('host.describe')).toHaveLength(1)
     } finally {
       controller.stop()
+    }
+  })
+
+  it('surfaces unauthorized and stops retrying when describe is refused with HTTP 401', async () => {
+    const api = new FakeApiClient()
+    api.onDescribe = () => Promise.reject(new HttpError(401, 'transport failure for /api/host.describe: HTTP 401'))
+    const states: ConnectionState[] = []
+    let connected = 0
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const controller = new ConnectionController(api, {
+      onConnected: () => { connected++ },
+      onStateChange: state => states.push(state),
+    }, FAST)
+    controller.start()
+    try {
+      await vi.waitFor(() => { expect(states).toEqual(['unauthorized']) })
+      expect(connected).toBe(0)
+      expect(api.callsOf('host.describe')).toHaveLength(1) // refused exactly once
+      await new Promise(resolve => setTimeout(resolve, 60)) // longer than the backoff cap
+      expect(api.callsOf('host.describe')).toHaveLength(1) // loop stopped, no backoff retry
+    } finally {
+      controller.stop()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('surfaces unauthorized when a stream is refused with HTTP 401', async () => {
+    const api = new FakeApiClient()
+    const states: ConnectionState[] = []
+    let connected = 0
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const controller = new ConnectionController(api, {
+      onConnected: () => { connected++ },
+      onStateChange: state => states.push(state),
+    }, FAST)
+    controller.start()
+    try {
+      await vi.waitFor(() => { expect(connected).toBe(1) })
+      api.failStreams(new HttpError(401, 'transport failure for /api/events.mux: HTTP 401'))
+      await vi.waitFor(() => { expect(states).toContain('unauthorized') })
+      expect(api.callsOf('host.describe')).toHaveLength(1) // no retry after auth refusal
+    } finally {
+      controller.stop()
+      warnSpy.mockRestore()
     }
   })
 })

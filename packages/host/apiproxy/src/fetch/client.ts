@@ -321,7 +321,7 @@ export abstract class AbstractApiClient implements IApiClient {
       body: JSON.stringify(body),
       ...requestSignal === undefined ? {} : { signal: requestSignal },
     })
-    if (!response.ok) throw new Error(`transport failure for ${path}: HTTP ${response.status}`)
+    if (!response.ok) throw new HttpError(response.status, `transport failure for ${path}: HTTP ${response.status}`)
     return response
   }
 
@@ -373,7 +373,7 @@ export abstract class AbstractApiClient implements IApiClient {
     onOpen?: () => void,
   ): AsyncGenerator<RpcRequest<F>> {
     const response = await this.doFetch(new URL(path, this.resolveBase()), { signal })
-    if (!response.ok || response.body === null) throw new Error(`transport failure for ${path}: HTTP ${response.status}`)
+    if (!response.ok || response.body === null) throw new HttpError(response.status, `transport failure for ${path}: HTTP ${response.status}`)
     onOpen?.()
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
@@ -537,6 +537,20 @@ export class InProcessApiClient extends AbstractApiClient {
         .then(resolve, reject)
         .finally(() => { signal.removeEventListener('abort', onAbort) })
     })
+  }
+}
+
+/**
+ * HTTP-status transport failure (as opposed to a business `RpcError`): the
+ * carrier preserves the HTTP status so consumers can distinguish an
+ * authentication refusal (401) from an ordinary transport loss without string
+ * matching. Only the fetch carrier throws this — business errors stay on the
+ * `RpcResult` error branch.
+ */
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+    this.name = 'HttpError'
   }
 }
 

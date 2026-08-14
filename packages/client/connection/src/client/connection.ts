@@ -1,4 +1,5 @@
 import type { HostDescription, IApiClient, HostFrame, MuxFrame, RpcRequest } from './api.ts'
+import { HttpError } from './api.ts'
 
 /** Reconnect/backoff tunables (deployment-varying — no hardcoded tunables; these become the
  *  future `ctx.connection` plugin's Config). All fields optional; defaults below. */
@@ -36,8 +37,10 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** Coarse connection state for the UI: 'connected' after each generation's handshake,
- *  'reconnecting' the moment the generation fails (covers the whole backoff+retry span). */
-export type ConnectionState = 'connected' | 'reconnecting'
+ *  'reconnecting' the moment the generation fails (covers the whole backoff+retry span), and
+ *  'unauthorized' when the server refuses the request with HTTP 401 (authentication, not a
+ *  transient transport loss — the controller stops retrying and surfaces the gate). */
+export type ConnectionState = 'connected' | 'reconnecting' | 'unauthorized'
 
 /** Frame sink callbacks: the Controller owns the physical streams; business dispatch belongs to
  *  SessionManager. */
@@ -120,13 +123,21 @@ export class ConnectionController {
         new Promise<void>((resolve) => { hostOpened = resolve }),
       ])
 
+      // An HTTP 401 from either carrier path is an authentication refusal, not a
+      // transient transport loss: collect it so the loop can surface 'unauthorized'
+      // and stop instead of backoff-retrying forever.
+      let unauthorized = false
+      const markUnauthorized = (error: unknown): void => {
+        if (error instanceof HttpError && error.status === 401) unauthorized = true
+      }
+
       const failed = new Promise<void>((resolve) => {
         const settle = (): void => {
           if (gen === this.generation && !ac.signal.aborted) ac.abort()
           resolve()
         }
-        void this.pumpStream(this.api.events.mux({}, ac.signal, muxOpened), this.sinks.onMuxEnvelope, settle)
-        void this.pumpStream(this.api.events.host({}, ac.signal, hostOpened), this.sinks.onHostEnvelope, settle)
+        void this.pumpStream(this.api.events.mux({}, ac.signal, muxOpened), this.sinks.onMuxEnvelope, settle, markUnauthorized)
+        void this.pumpStream(this.api.events.host({}, ac.signal, hostOpened), this.sinks.onHostEnvelope, settle, markUnauthorized)
       })
 
       try {
@@ -153,13 +164,21 @@ export class ConnectionController {
         if (this.isGenerationActive(ac)) {
           this.callSink(() => { this.sinks.onConnected?.(descriptionResult.value) })
         }
-      } catch {
+      } catch (error) {
         // Transport failure: treat as generation failure, fall through to the shared backoff.
+        markUnauthorized(error)
         if (!ac.signal.aborted) ac.abort()
       }
 
       await failed
       if (!this.isRunning()) return
+
+      // Authentication refusal: stop the loop (no backoff) and surface the gate.
+      if (unauthorized) {
+        this.emitState('unauthorized')
+        return
+      }
+
       this.emitState('reconnecting')
       this.attempt += 1
       console.warn(`[web-runtime] connection lost, retry #${this.attempt}`)
@@ -179,14 +198,16 @@ export class ConnectionController {
     stream: AsyncIterable<RpcRequest<F>>,
     sink: ((envelope: RpcRequest<F>) => void) | undefined,
     onEnd: () => void,
+    onError?: (error: unknown) => void,
   ): Promise<void> {
     try {
       for await (const envelope of stream) {
         if (envelope.payload.type === 'stream/error') break
         if (sink !== undefined) this.callSink(() => { sink(envelope) })
       }
-    } catch {
+    } catch (error) {
       // Stream loss: converge on onEnd, which triggers the shared reconnect.
+      onError?.(error)
     }
     onEnd()
   }
