@@ -15,9 +15,31 @@ import type { Duplex } from 'node:stream'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 
+/** Guard decision returned by `web-server/request` listeners. */
+export interface WebRequestDecision {
+  /** false refuses the request; the WebServer writes `status` and stops dispatch. */
+  allow: boolean
+  /** HTTP refusal status; upgrade refusals are always 403. Defaults to 403. */
+  status?: number
+  /** Extra response headers on a refusal (e.g. Set-Cookie, Location, WWW-Authenticate). */
+  headers?: Record<string, string>
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     webServer: WebServer
+  }
+
+  interface Events {
+    /**
+     * Waterfall around every HTTP request and WebSocket upgrade, before route
+     * matching. Call `next()` to allow the request; return `{ allow: false }`
+     * directly to short-circuit and refuse it. Listeners may rewrite `req`
+     * before `next()` or observe/audit after it returns.
+     * @param req - the raw incoming request.
+     * @mode waterfall
+     */
+    'web-server/request'(req: IncomingMessage, next: () => WebRequestDecision | Promise<WebRequestDecision>): WebRequestDecision | Promise<WebRequestDecision>
   }
 }
 
@@ -147,6 +169,14 @@ export class WebServer extends Service {
   /** Listen; resolves once the socket is bound (rejection = FAILED fiber). */
   async [Service.init](): Promise<void> {
     const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const decision = await this.ctx.waterfall('web-server/request', req, () => ({ allow: true }))
+      if (!decision.allow) {
+        const status = decision.status ?? 403
+        if (decision.headers === undefined) res.writeHead(status)
+        else res.writeHead(status, decision.headers)
+        res.end('forbidden')
+        return
+      }
       /* v8 ignore next -- `?? '/'` arm: node:http always sets url on server
       requests; the field is only optional on the client-side IncomingMessage type */
       const rawPath = new URL(req.url ?? '/', 'http://x').pathname
@@ -188,29 +218,41 @@ export class WebServer extends Service {
         socket.off('error', onError)
         this.upgradedSockets.delete(socket)
       })
-      let route: WebUpgradeRoute | undefined
-      try {
-        /* v8 ignore next -- node:http always sets url on server requests. */
-        route = this.upgrades.get(new URL(req.url ?? '/', 'http://x').pathname)
-      } catch (error) {
-        this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
-        socket.destroy()
-        return
-      }
-      if (route === undefined) {
-        socket.destroy()
-        return
-      }
-      this.upgradedSockets.add(socket)
-      try {
-        Promise.resolve(route.handler(req, socket, head)).catch((error: unknown) => {
+
+      void Promise.resolve(this.ctx.waterfall('web-server/request', req, () => ({ allow: true })))
+        .then((decision) => {
+          if (!decision.allow) {
+            socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 9\r\n\r\nforbidden')
+            return
+          }
+          let route: WebUpgradeRoute | undefined
+          try {
+            /* v8 ignore next -- node:http always sets url on server requests. */
+            route = this.upgrades.get(new URL(req.url ?? '/', 'http://x').pathname)
+          } catch (error) {
+            this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
+            socket.destroy()
+            return
+          }
+          if (route === undefined) {
+            socket.destroy()
+            return
+          }
+          this.upgradedSockets.add(socket)
+          try {
+            Promise.resolve(route.handler(req, socket, head)).catch((error: unknown) => {
+              this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
+              socket.destroy()
+            })
+          } catch (error) {
+            this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
+            socket.destroy()
+          }
+        })
+        .catch((error: unknown) => {
           this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
           socket.destroy()
         })
-      } catch (error) {
-        this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
-        socket.destroy()
-      }
     })
 
     await new Promise<void>((resolve, reject) => {

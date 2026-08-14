@@ -223,4 +223,62 @@ describe('real Loader composition', () => {
       root = firstRoot
     }
   })
+
+  it('dispatches the web-server/request waterfall before routing', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const server = loaded.webServer
+    const port = server.port
+    server.register({ kind: 'exact', path: '/guard', handler: (_req, res) => { res.writeHead(200); res.end('OK') } })
+
+    // No listener: the innermost next() defaults to allow, so behaviour is unchanged.
+    expect(await request(port, '/guard')).toMatchObject({ status: 200, body: 'OK' })
+
+    // An allowing listener passes the request through and runs once per request.
+    let allowed = 0
+    const disposeAllow = loaded.on('web-server/request', (_req, next) => { allowed += 1; return next() })
+    expect(await request(port, '/guard')).toMatchObject({ status: 200, body: 'OK' })
+    expect(allowed).toBe(1)
+    disposeAllow()
+
+    // A refusing listener short-circuits with the declared status and headers.
+    loaded.on('web-server/request', (_req, _next) => ({ allow: false, status: 401, headers: { 'x-deny': 'yes' } }))
+    const refused = await fetch(`http://127.0.0.1:${String(port)}/guard`)
+    expect(refused.status).toBe(401)
+    expect(refused.headers.get('x-deny')).toBe('yes')
+    expect(await refused.text()).toBe('forbidden')
+
+    // Short-circuit: a later listener never runs once an earlier one refuses.
+    let secondCalled = false
+    loaded.on('web-server/request', (_req, next) => { secondCalled = true; return next() })
+    expect((await request(port, '/guard')).status).toBe(401)
+    expect(secondCalled).toBe(false)
+  })
+
+  it('refuses a WebSocket upgrade through web-server/request', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const server = loaded.webServer
+    const port = server.port
+    server.registerUpgrade({
+      path: '/events',
+      handler: (_req, socket) => {
+        socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dsh-test\r\n\r\n')
+      },
+    })
+
+    loaded.on('web-server/request', (_req, _next) => ({ allow: false }))
+    const socket = connect(port, '127.0.0.1')
+    await once(socket, 'connect')
+    const response = once(socket, 'data')
+    socket.write([
+      'GET /events HTTP/1.1',
+      `Host: 127.0.0.1:${String(port)}`,
+      'Connection: Upgrade',
+      'Upgrade: dsh-test',
+      '',
+      '',
+    ].join('\r\n'))
+    const [data] = await response as [Buffer]
+    expect(String(data)).toContain('403 Forbidden')
+    socket.destroy()
+  })
 })
